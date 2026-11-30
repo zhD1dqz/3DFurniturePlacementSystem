@@ -11,10 +11,13 @@ import sys
 import time
 
 import numpy as np
+from PIL import Image
 from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from capture_select import CaptureSelectError, choose_frames
+from frame_select import measure
 from inspect_result import read_gaussians
 from reconstruct import gaussian_info, prepare_brush_images
 
@@ -95,6 +98,49 @@ def center(pose):
     return -rotation(pose[1]).T @ pose[2]
 
 
+def measure_capture_image(path):
+    with Image.open(path) as image:
+        gray = image.convert('L')
+        gray.thumbnail((160, 160), Image.Resampling.BILINEAR)
+        width, height = gray.size
+        if width < 16 or height < 16:
+            raise ValueError('画面太小，无法评分')
+        return measure(gray.tobytes(), width, height)
+
+
+def training_frames(source, metadata):
+    records, scored = [], 0
+    for frame in metadata:
+        pose = np.array(frame['camera_to_world_gl_column_major'], dtype=float).reshape(4, 4, order='F')
+        record = {'name': frame['image'], 'pose': pose.tolist(), 'sharpness': None, 'ghost': 0.0, 'partial': 0}
+        try:
+            image_score = measure_capture_image(source / frame['image'])
+        except (OSError, ValueError):
+            image_score = None
+        if image_score is not None:
+            record.update(sharpness=image_score['sharpness'], ghost=image_score['ghost'], partial=image_score['partial'])
+            scored += 1
+        records.append(record)
+    try:
+        decision = choose_frames(records, use_image_scores=scored > 0)
+    except CaptureSelectError as exc:
+        raise ValueError(str(exc)) from exc
+    selected_set = set(decision['selected'])
+    report = {
+        'mode': 'pose_and_image' if scored else 'pose_only',
+        'candidate_count': len(metadata), 'scored_count': scored, 'selected_count': len(selected_set),
+        'rejected_counts': decision['rejected_counts'], 'relaxed': decision['relaxed'],
+        'sharpness_median': round(float(decision['sharpness_median']), 4),
+        'few_shot_frames': [records[index]['name'] for index in decision['few_shot']],
+        'frames': [{
+            'image': record['name'], 'selected': index in selected_set, 'reason': decision['reasons'].get(index),
+            'sharpness': None if record['sharpness'] is None else round(float(record['sharpness']), 4),
+            'ghost': round(float(record['ghost']), 4), 'partial': int(record['partial']),
+        } for index, record in enumerate(records)],
+    }
+    return [metadata[index] for index in decision['selected']], report
+
+
 def process_capture(folder, update, cancelled, budget_seconds=600, steps=7000, resolution=1280):
     started = time.monotonic()
     # Reserve time to validate and publish a final file or the latest checkpoint.
@@ -104,6 +150,9 @@ def process_capture(folder, update, cancelled, budget_seconds=600, steps=7000, r
     report = validate_capture(source)
     (folder/'capture-validation.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     metadata = [json.loads(p.read_text(encoding='utf-8')) for p in sorted(source.glob('frame-*.json'))]
+    update(phase='selecting', message='筛掉模糊、重影和过近视角')
+    metadata, selection = training_frames(source, metadata)
+    (folder/'frame_selection.json').write_text(json.dumps(selection, ensure_ascii=False, indent=2), encoding='utf-8')
     images = folder/'dataset/images'
     images.mkdir(parents=True)
     originals = {}
@@ -246,5 +295,6 @@ def process_capture(folder, update, cancelled, budget_seconds=600, steps=7000, r
             'model_sha256': sha(folder/'model.ply'), 'model_bytes': (folder/'model.ply').stat().st_size,
             'elapsed_seconds': round(time.monotonic()-started, 3), 'stopped_for_time_budget': limited,
             'quality_state': 'time_limited' if limited else 'all_steps_completed',
+            'candidate_frames': selection['candidate_count'], 'selected_frames': selection['selected_count'],
             'backend': 'COLMAP known-pose triangulation and BA / Brush / computer GPU',
             'scope': 'Desktop image matching, triangulated geometry and pose refinement aligned to ARCore metric coordinates; Gaussian training on computer'}

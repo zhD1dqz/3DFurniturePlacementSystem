@@ -140,8 +140,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(state["metrics"]["registered_frames"], 100)
         self.assertEqual(pipeline.gaussian_info(self.output / "model.ply")["gaussian_count"], 2)
         self.assertTrue((self.output / "dataset/sparse/0/cameras.bin").is_file())
-        ffmpeg = next(call for call in self.calls() if call["tool"] == "ffmpeg")
-        self.assertIn(str(self.video), ffmpeg["args"])
+        ffmpeg_calls = [call for call in self.calls() if call["tool"] == "ffmpeg"]
+        self.assertEqual(len(ffmpeg_calls), 2)
+        self.assertIn(str(self.video), ffmpeg_calls[0]["args"])
+        self.assertIn(str(pipeline.PRESET["candidate_frames"]), ffmpeg_calls[0]["args"])
+        self.assertEqual(state["metrics"]["frame_filter"], "uniform_fallback")
+        self.assertEqual(state["metrics"]["frame_count"], 100)
+        self.assertTrue((self.output / "frame_selection.json").is_file())
         self.assertFalse((self.output / ".run.lock").exists())
 
     def test_resume_skips_completed_frames(self):
@@ -149,7 +154,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(first["status"], "ready")
         result = self.run_pipeline(self.args(resume=True))
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(sum(c["tool"] == "ffmpeg" for c in self.calls()), 1)
+        self.assertEqual(sum(c["tool"] == "ffmpeg" for c in self.calls()), 2)
 
     def test_resume_rejects_changed_video(self):
         self.run_pipeline(self.args("frames"))

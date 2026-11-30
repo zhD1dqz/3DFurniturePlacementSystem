@@ -16,12 +16,22 @@ import subprocess
 import sys
 import time
 
+import frame_select
+
 
 ROOT = Path(__file__).resolve().parent
 PRESET = {
     "target_frames": 100,
+    "candidate_frames": 320,
+    "thumbnail_width": 160,
     "max_image_size": 1024,
     "min_frames": 30,
+    "blur_ratio": frame_select.DEFAULTS["blur_ratio"],
+    "blur_floor": frame_select.DEFAULTS["blur_floor"],
+    "ghost_min": frame_select.DEFAULTS["ghost_min"],
+    "motion_anisotropy": frame_select.DEFAULTS["motion_anisotropy"],
+    "duplicate_distance": frame_select.DEFAULTS["duplicate_distance"],
+    "few_shot_frames": frame_select.DEFAULTS["few_shot_frames"],
     "min_registered_ratio": 0.75,
     "iterations": 7000,
     "sh_degree": 2,
@@ -164,7 +174,22 @@ def probe_video(tools, video):
             raise ValueError("invalid video dimensions/duration")
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise PipelineError("视频没有可读取的画面或有效时长，请使用普通 MP4/MOV 视频。") from exc
-    return {"duration_seconds": duration, "width": width, "height": height}
+    return {"duration_seconds": duration, "width": width, "height": height,
+            "fps": source_frame_rate(stream.get("avg_frame_rate"))}
+
+
+def source_frame_rate(value):
+    if not value or value == "0/0" or "/" not in str(value):
+        return None
+    numerator, denominator = str(value).split("/", 1)
+    try:
+        denominator = float(denominator)
+        rate = float(numerator) / denominator if denominator else 0.0
+    except ValueError:
+        return None
+    if not math.isfinite(rate) or rate < 1 or rate > 240:
+        return None
+    return rate
 
 
 def binary_count(path):
@@ -299,6 +324,83 @@ def run_lock(output):
         path.unlink(missing_ok=True)
 
 
+def selection_settings():
+    return {key: PRESET[key] for key in frame_select.DEFAULTS}
+
+
+def extract_frames(tools, video, output, attempt, metadata):
+    """Sample densely, then drop blur, ghosting, cropped subjects, and near-duplicate angles."""
+    candidates = attempt / "candidates"
+    candidates.mkdir()
+    limit = PRESET["max_image_size"]
+    duration = metadata["duration_seconds"]
+    source_fps = metadata.get("fps") or 30
+    available = max(1, int(source_fps * duration))
+    # Do not ask ffmpeg to duplicate frames just to hit the candidate budget.
+    wanted = min(PRESET["candidate_frames"], available)
+    fps = wanted / duration
+    filters = (
+        f"fps={fps:.12g},"
+        f"scale=w='min(iw,{limit})':h='min(ih,{limit})':force_original_aspect_ratio=decrease"
+    )
+    run_logged(tools.command("ffmpeg") + ["-hide_banner", "-nostdin", "-n", "-i", str(video),
+               "-map", "0:v:0", "-vf", filters, "-frames:v", str(wanted),
+               "-q:v", "2", str(candidates / "frame_%04d.jpg")], attempt / "frames.log")
+    jpegs = sorted(candidates.glob("frame_*.jpg"))
+    if len(jpegs) < PRESET["min_frames"] or any(path.stat().st_size == 0 for path in jpegs):
+        raise PipelineError("有效抽帧不足 30 张或包含空文件，请检查视频。")
+    thumbs = attempt / "thumbs"
+    thumbs.mkdir()
+    run_logged(tools.command("ffmpeg") + ["-hide_banner", "-nostdin", "-n", "-start_number", "1",
+               "-i", str(candidates / "frame_%04d.jpg"),
+               "-vf", f"scale={PRESET['thumbnail_width']}:-2,format=gray",
+               str(thumbs / "frame_%04d.pgm")], attempt / "thumbs.log")
+    folder = attempt / "frames"
+    folder.mkdir()
+    pgms = sorted(thumbs.glob("frame_*.pgm"))
+    try:
+        if len(pgms) != len(jpegs):
+            raise ValueError("缩略图数量和抽帧不一致")
+        measures = frame_select.load_measures(pgms)
+        decision = frame_select.choose(measures, selection_settings())
+    except frame_select.FrameSelectError as exc:
+        raise PipelineError(str(exc)) from exc
+    except ValueError:
+        measures = None
+        decision = None
+    if decision is None:
+        chosen = frame_select.uniform_indices(len(jpegs), PRESET["target_frames"])
+        output_names = {}
+        for number, index in enumerate(chosen, start=1):
+            name = f"frame_{number:04d}.jpg"
+            shutil.copy2(jpegs[index], folder / name)
+            output_names[index] = name
+        few = frame_select.uniform_indices(len(chosen), min(PRESET["few_shot_frames"], len(chosen)))
+        report = {
+            "mode": "uniform_fallback",
+            "candidate_count": len(jpegs),
+            "selected_count": len(chosen),
+            "rejected_counts": {},
+            "relaxed": False,
+            "few_shot_frames": [output_names[chosen[index]] for index in few],
+            "frames": [{"source": jpegs[index].name, "output": output_names[index]} for index in chosen],
+        }
+    else:
+        output_names = {}
+        for number, index in enumerate(decision["selected"], start=1):
+            name = f"frame_{number:04d}.jpg"
+            shutil.copy2(jpegs[index], folder / name)
+            output_names[index] = name
+        report = frame_select.selection_report(
+            [path.name for path in jpegs], measures, decision, output_names)
+    kept = list(folder.glob("frame_*.jpg"))
+    if len(kept) < PRESET["min_frames"] or any(path.stat().st_size == 0 for path in kept):
+        raise PipelineError("筛选后有效画面不足 30 张或包含空文件，请检查视频。")
+    folder.rename(output / "frames")
+    write_json(output / "frame_selection.json", report)
+    return report
+
+
 def execute_pipeline(args, tools):
     video = Path(args.video).expanduser().resolve()
     output = Path(args.output).expanduser().resolve()
@@ -337,20 +439,12 @@ def execute_pipeline(args, tools):
                 started = time.monotonic()
                 if stage == "frames":
                     metadata = probe_video(tools, video)
-                    folder = attempt / "frames"
-                    folder.mkdir()
-                    fps = PRESET["target_frames"] / metadata["duration_seconds"]
-                    # Respect video rotation, preserve aspect ratio, and avoid upscaling.
-                    limit = PRESET["max_image_size"]
-                    filters = f"fps={fps:.12g},scale=w='min(iw,{limit})':h='min(ih,{limit})':force_original_aspect_ratio=decrease"
-                    run_logged(tools.command("ffmpeg") + ["-hide_banner", "-nostdin", "-n", "-i", str(video),
-                               "-map", "0:v:0", "-vf", filters, "-frames:v", str(PRESET["target_frames"]),
-                               "-q:v", "2", str(folder / "frame_%04d.jpg")], attempt / "frames.log")
-                    frames = list(folder.glob("frame_*.jpg"))
-                    if len(frames) < PRESET["min_frames"] or any(p.stat().st_size == 0 for p in frames):
-                        raise PipelineError("有效抽帧不足 30 张或包含空文件，请检查视频。")
-                    folder.rename(output / "frames")
-                    state["metrics"].update(metadata, frame_count=len(frames))
+                    report = extract_frames(tools, video, output, attempt, metadata)
+                    state["metrics"].update(
+                        metadata, frame_count=report["selected_count"],
+                        candidate_count=report["candidate_count"], frame_filter=report["mode"],
+                        rejected_counts=report["rejected_counts"],
+                        few_shot_count=len(report["few_shot_frames"]))
                 elif stage == "colmap":
                     state["metrics"].update(reconstruct_colmap(tools, output, attempt))
                 else:
